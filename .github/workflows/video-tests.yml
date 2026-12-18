@@ -1,0 +1,148 @@
+name: Video test automation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_android:
+        description: Also run Android emulator tests (needs apps/android/app.apk)
+        type: boolean
+        default: false
+      grep:
+        description: Only web tests matching this tag (e.g. @smoke)
+        required: false
+        default: ''
+
+concurrency:
+  group: video-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TEST_ENV: demo
+  MOCK_API: 'true'
+  CI: 'true'
+
+jobs:
+  web:
+    name: Web player (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # chromium = bundled build (WebM only); chrome = branded Chrome (H.264 + Widevine)
+        browser: [chromium, chrome]
+    env:
+      BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install browser
+        run: npx playwright install --with-deps ${{ matrix.browser == 'chrome' && 'chrome' || 'chromium' }}
+      - run: npm run typecheck
+      - name: Generate test media
+        run: npm run media:generate
+      - name: Run web tests
+        run: npx playwright test ${{ inputs.grep && format('--grep "{0}"', inputs.grep) || '' }}
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ matrix.browser }}
+          path: |
+            reports/playwright-html
+            test-results
+          retention-days: 14
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results-web-${{ matrix.browser }}
+          path: allure-results
+          retention-days: 14
+
+  android:
+    name: Android emulator (Appium)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_android
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      wiremock:
+        image: wiremock/wiremock:3.13.1
+        ports: ['8089:8080']
+    env:
+      PLATFORM: android
+      APP_PATH_ANDROID: ${{ github.workspace }}/apps/android/app.apk
+      # The emulator reaches the host's WireMock at 10.0.2.2; build the test app against that URL.
+      MOCK_SERVER_URL: http://localhost:8089
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Load WireMock default mappings
+        run: |
+          for f in wiremock/mappings/*.json; do
+            curl -fs -X POST http://localhost:8089/__admin/mappings -H 'Content-Type: application/json' --data-binary @"$f"
+          done
+      - name: Install Appium 2 + UiAutomator2
+        run: |
+          npm install -g appium
+          appium driver install uiautomator2
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Run tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: npm run test:android
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-results
+          path: |
+            allure-results
+            reports/wdio-artifacts
+            logs
+
+  allure-report:
+    name: Allure report
+    needs: [web]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: allure-results-*
+          path: allure-results
+          merge-multiple: true
+      - run: npm run allure:generate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: reports/allure-report
+          retention-days: 30
